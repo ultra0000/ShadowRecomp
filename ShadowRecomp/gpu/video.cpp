@@ -20,12 +20,16 @@
 #include "ubershaders/fixed_function_pixel_shader_variants.h"
 #include "ubershaders/fixed_function_vertex_shader_variants.h"
 #include "frame_pacing/frame_pacer.h"
+#include "profiler/profiler.h"
 #include <app.h>
 #include <bc_diff.h>
 #include <cpu/guest_thread.h>
 #include <decompressor.h>
 #include <input/input.h>
 #include <plume_vulkan.h>
+#ifdef SHADOW_RECOMP_D3D12
+#include <plume_d3d12.h>
+#endif
 
 #include <res/bc_diff/button_bc_diff_gc.bin.h>
 #include <res/bc_diff/button_bc_diff_ps2.bin.h>
@@ -42,6 +46,7 @@
 #include <shader/shader_cache.h>
 #include <ui/imgui_utils.h>
 #include <ui/installer_wizard.h>
+#include <ui/boot_precompile.h>
 #include <xxHashMap.h>
 #include <rapidhash.h>
 #include <shared_mutex>
@@ -60,6 +65,7 @@ const uint32_t g_cameraAddr = 0x540C40;
 #define DepthStencilFormat RenderFormat::D32_FLOAT
 
 #ifdef SHADOW_RECOMP_D3D12
+#include "requirements.h"
 #include "FixedFunctionVertexShader.hlsl.dxil.h"
 #include "FixedFunctionPixelShader.hlsl.dxil.h"
 #include "shader/PassthroughVertexShader.hlsl.dxil.h"
@@ -194,6 +200,8 @@ static RenderVertexBufferView g_vertexBufferViews[16];
 static RenderInputSlot g_inputSlots[16];
 static RenderIndexBufferView g_indexBufferView({}, 0, RenderFormat::R16_UINT);
 
+thread_local PendingRenderCommands g_pendingRenderCommands;
+
 int32_t* g_texture_stage_states = nullptr;
 int32_t g_dirty_texture_stage_states[4 * X_D3DTSS_MAX]; //128 because 4 stages * 32 texture stage state possible
 
@@ -242,128 +250,12 @@ static void SetDirtyValue(bool& dirtyState, T& dest, const T& src)
 	}
 }
 
-static constexpr size_t PROFILER_VALUE_COUNT = 256;
-static size_t g_profilerValueIndex;
-
-struct Profiler
-{
-	std::atomic<double> value;
-	double values[PROFILER_VALUE_COUNT];
-	std::chrono::steady_clock::time_point start;
-	bool started = false;
-	bool active = false; // true between Begin and End; used to attribute queue waits
-
-	void Begin()
-	{
-		start = std::chrono::steady_clock::now();
-		started = true;
-		active = true;
-	}
-
-	void End()
-	{
-		if (!started)
-			return;
-		value = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-		active = false;
-	}
-
-	void Set(double v)
-	{
-		value = v;
-	}
-
-	void Reset()
-	{
-		End();
-		Begin();
-	}
-
-	double UpdateAndReturnAverage()
-	{
-		values[g_profilerValueIndex] = value;
-		return std::accumulate(values, values + PROFILER_VALUE_COUNT, 0.0) / PROFILER_VALUE_COUNT;
-	}
-};
-
-struct FrameAccumulator
-{
-	std::atomic<double> value{ 0.0 };
-	double values[PROFILER_VALUE_COUNT];
-	double accum = 0.0;
-
-	void Add(double ms) { accum += ms; }
-	void SnapshotAndReset()
-	{
-		value = accum;
-		accum = 0.0;
-	}
-	double UpdateAndReturnAverage()
-	{
-		values[g_profilerValueIndex] = value.load();
-		return std::accumulate(values, values + PROFILER_VALUE_COUNT, 0.0) / PROFILER_VALUE_COUNT;
-	}
-};
-
-static std::atomic<bool> g_detailedProfilerEnabled{ false };
-
-// RAII scope timer that adds elapsed time to a FrameAccumulator.
-struct RtScopeTimer
-{
-	std::chrono::steady_clock::time_point start;
-	FrameAccumulator& accum;
-	bool enabled;
-	RtScopeTimer(FrameAccumulator& a) : accum(a), enabled(g_detailedProfilerEnabled.load(std::memory_order_relaxed))
-	{
-		if (enabled)
-			start = std::chrono::steady_clock::now();
-	}
-	~RtScopeTimer()
-	{
-		if (enabled)
-			accum.Add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-	}
-};
-
-static double g_applicationValues[PROFILER_VALUE_COUNT];
-static double g_frameIntervalMs = 0.0;
-static Profiler g_gpuFrameProfiler;
-static Profiler g_presentProfiler;
-static Profiler g_updateDirectorProfiler;
-static Profiler g_renderDirectorProfiler;
-static Profiler g_frameFenceProfiler;
-static Profiler g_presentWaitProfiler;
-static Profiler g_swapChainAcquireProfiler;
-static Profiler g_frameEndWaitProfiler;
-
 // --- Per-frame command counters (reset at EndFrame) ---
-// Render thread only, so plain integers: a lock-prefixed add per command is measurable.
 static uint32_t g_drawCallCount = 0;      // DrawPrimitive + DrawIndexedPrimitive + DrawPrimitiveUP
 static uint32_t g_stateChangeCount = 0;   // All non-draw, non-frame-boundary commands
 static uint32_t g_totalCommandCount = 0;  // Everything
-static uint32_t g_drawCallCountSnapshot = 0;
-static uint32_t g_stateChangeCountSnapshot = 0;
-static uint32_t g_totalCommandCountSnapshot = 0;
 static uint32_t g_psoCacheHits = 0;
 static uint32_t g_psoCacheMisses = 0;
-static uint32_t g_psoCacheHitsSnapshot = 0;
-static uint32_t g_psoCacheMissesSnapshot = 0;
-
-// --- Render-thread per-frame breakdown (cumulative; snapshot at frame end) ---
-static FrameAccumulator g_rtPsoWorkAccum;
-static FrameAccumulator g_rtFlushWorkAccum;
-static FrameAccumulator g_rtDrawCallAccum;
-static FrameAccumulator g_rtQueueWaitAccum;
-// Queue idle while the render-thread frame bracket is open (inside Render-Thread Work).
-static FrameAccumulator g_rtQueueWaitInFrameAccum;
-static FrameAccumulator g_gtDrawRecordingAccum;
-static FrameAccumulator g_gtStateFlushAccum;
-static FrameAccumulator g_rtOtherCmdsAccum;
-static FrameAccumulator g_rtDrawHandlerAccum;
-static FrameAccumulator g_rtBeginCmdListWorkAccum;
-
-static bool g_profilerVisible;
-static bool g_profilerWasToggled;
 
 #ifdef SHADOW_RECOMP_D3D12
 static bool g_vulkan = false;
@@ -821,7 +713,7 @@ static void LoadEmbeddedResources()
 	g_buttonBcDiff_PS2 = decompressZstd(g_button_bc_diff_ps2, g_button_bc_diff_ps2_uncompressed_size);
 }
 
-constexpr float PIPELINE_PRECOMPILE_SHADER_STAGE_END = 0.55f;
+constexpr float PIPELINE_PRECOMPILE_SHADER_STAGE_END = 0.02f;
 
 static void PrecompileShaders(const std::function<void(float)>& progress = {})
 {
@@ -829,6 +721,11 @@ static void PrecompileShaders(const std::function<void(float)>& progress = {})
 	for (size_t i = 0; i < g_shaderCacheEntryCount; i++)
 	{
 		auto& entry = g_shaderCacheEntries[i];
+		if (entry.guestShader != nullptr)
+		{
+			continue;
+		}
+
 		GuestShader* guestShader = g_userHeap.AllocPhysical<GuestShader>(ResourceType::VertexShader);
 		guestShader->shaderCacheEntry = &entry;
 		entry.guestShader = guestShader;
@@ -850,7 +747,7 @@ static void PrecompileShaders(const std::function<void(float)>& progress = {})
 #endif
 		if (progress)
 		{
-			progress(PIPELINE_PRECOMPILE_SHADER_STAGE_END * (float)(i + 1) / (float)g_shaderCacheEntryCount);
+			progress((float)(i + 1) / (float)g_shaderCacheEntryCount);
 		}
 	}
 	auto totalElapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - totalStart).count();
@@ -932,7 +829,6 @@ static_assert(uint32_t(RenderFormat::MAX) == 75);
 static Mutex g_pipelineCacheMutex;
 static std::atomic<bool> g_pipelineCacheShutdownDone{ false };
 static ankerl::unordered_dense::map<uint64_t, PipelineCacheEntry> g_pipelineCacheEntries;
-static bool TryCompileFromCacheEntry(const PipelineCacheEntry& entry);
 
 
 static std::filesystem::path GetCachePath()
@@ -1000,20 +896,20 @@ static void SavePipelineCache()
 	LOGFN("PipelineCache: Saved {} entries", entryCount);
 }
 
-static void PrecompileUserPipelines()
+static std::vector<PipelineCacheEntry> LoadUserPipelineCache()
 {
 	auto path = GetPipelineCachePath();
 	if (!std::filesystem::exists(path))
 	{
 		LOGFN("PipelineCache: No cache file found at {}", path.string());
-		return;
+		return {};
 	}
 
 	std::ifstream file(path, std::ios::binary);
 	if (!file.is_open())
 	{
 		LOGFN("PipelineCache: Failed to open {}", path.string());
-		return;
+		return {};
 	}
 
 	std::error_code ec;
@@ -1021,14 +917,14 @@ static void PrecompileUserPipelines()
 	if (ec)
 	{
 		LOGFN("PipelineCache: Failed to get file size for {}", path.string());
-		return;
+		return {};
 	}
 
 	constexpr size_t headerSize = sizeof(PIPELINE_CACHE_MAGIC) + sizeof(PIPELINE_CACHE_VERSION) + sizeof(uint32_t);
 	if (fileSize < headerSize)
 	{
 		LOGFN("PipelineCache: File too small for header ({} bytes)", fileSize);
-		return;
+		return {};
 	}
 
 	uint32_t magic, version, entryCount;
@@ -1039,7 +935,7 @@ static void PrecompileUserPipelines()
 	if (magic != PIPELINE_CACHE_MAGIC || version != PIPELINE_CACHE_VERSION)
 	{
 		LOGFN("PipelineCache: Invalid cache file (magic={:X} version={})", magic, version);
-		return;
+		return {};
 	}
 
 	std::vector<uint8_t> compressed(fileSize - headerSize);
@@ -1049,7 +945,7 @@ static void PrecompileUserPipelines()
 	if (entryCount == 0 || ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != rawSize)
 	{
 		LOGFN("PipelineCache: corrupt file ({} entries)", entryCount);
-		return;
+		return {};
 	}
 
 	std::vector<PipelineCacheEntry> entries(entryCount);
@@ -1057,45 +953,13 @@ static void PrecompileUserPipelines()
 	if (ZSTD_isError(decompressedSize) || decompressedSize != rawSize)
 	{
 		LOGFN("PipelineCache: ZSTD failed ({})", ZSTD_isError(decompressedSize) ? ZSTD_getErrorName(decompressedSize) : "unknown error");
-		return;
+		return {};
 	}
 
-	LOGFN("PipelineCache: Loading {} entries...", entryCount);
-
-	auto totalStart = std::chrono::steady_clock::now();
-	uint32_t compiled = 0;
-	uint32_t skipped = 0;
-	uint32_t dropped = 0;
-
-	for (auto& entry : entries)
-	{
-		if (!IsPipelineCacheEntryInRange(entry))
-		{
-			dropped++;
-			continue;
-		}
-
-		entry.pipelineHash = ComputePipelineEntryHash(entry);
-
-		if (TryCompileFromCacheEntry(entry))
-			compiled++;
-		else
-		{
-			EnqueueDeferredPipeline(entry);
-			skipped++;
-		}
-
-		{
-			std::lock_guard lock(g_pipelineCacheMutex);
-			g_pipelineCacheEntries.emplace(entry.pipelineHash, entry);
-		}
-	}
-
-	auto totalElapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - totalStart).count();
-	LOGFN("PipelineCache: Precompiled {} pipelines ({} skipped, {} dropped) in {:.2f} ms", compiled, skipped, dropped, totalElapsed);
+	return entries;
 }
 
-static bool TryCompileFromCacheEntry(const PipelineCacheEntry& entry)
+static bool BuildPipelineStateFromCacheEntry(const PipelineCacheEntry& entry, PipelineState& pipelineState)
 {
 	GuestShader* vertexShader = nullptr;
 	GuestShader* pixelShader = nullptr;
@@ -1138,7 +1002,6 @@ static bool TryCompileFromCacheEntry(const PipelineCacheEntry& entry)
 			return false;
 	}
 
-	PipelineState pipelineState;
 	pipelineState.vertexShader = vertexShader;
 	pipelineState.pixelShader = pixelShader;
 	pipelineState.vertexDeclaration = vertexDecl;
@@ -1177,15 +1040,117 @@ static bool TryCompileFromCacheEntry(const PipelineCacheEntry& entry)
 	pipelineState.specConstants = entry.specConstants;
 
 	SanitizePipelineState(pipelineState);
+	return true;
+}
+
+struct PipelineCompileJob
+{
+	XXH64_hash_t hash;
+	PipelineState pipelineState;
+	std::unique_ptr<RenderPipeline> pipeline;
+};
+
+static bool QueuePipelineCompile(const PipelineCacheEntry& entry, std::vector<PipelineCompileJob>& jobs, ankerl::unordered_dense::set<XXH64_hash_t, xxHash>& queued)
+{
+	PipelineState pipelineState;
+	if (!BuildPipelineStateFromCacheEntry(entry, pipelineState))
+	{
+		return false;
+	}
 
 	XXH64_hash_t hash = ComputePipelineStateHash(pipelineState);
-	auto& pipeline = g_pipelines[hash];
-	if (pipeline == nullptr)
+	if (g_pipelines.contains(hash) || !queued.insert(hash).second)
 	{
-		pipeline = CreateGraphicsPipeline(pipelineState);
-		return true;
+		return false;
 	}
-	return false;
+
+	jobs.push_back({ hash, pipelineState });
+	return true;
+}
+
+static void CompilePipelineJobs(std::vector<PipelineCompileJob>& jobs, const std::function<void(float)>& progress)
+{
+	size_t threadCount = std::min<size_t>({ std::max(std::thread::hardware_concurrency(), 1u), 8, jobs.size() });
+
+	std::atomic<size_t> next{ 0 };
+	std::atomic<size_t> done{ 0 };
+	auto compile = [&](bool reportProgress)
+		{
+			for (size_t i = next++; i < jobs.size(); i = next++)
+			{
+				jobs[i].pipeline = CreateGraphicsPipeline(jobs[i].pipelineState);
+				done++;
+				if (reportProgress && progress)
+				{
+					progress(float(done) / float(jobs.size()));
+				}
+			}
+		};
+
+	std::vector<std::thread> workers;
+	for (size_t t = 1; t < threadCount; t++)
+	{
+		workers.emplace_back(compile, false);
+	}
+	compile(true);
+
+	for (auto& worker : workers)
+	{
+		worker.join();
+	}
+
+	for (auto& job : jobs)
+	{
+		g_pipelines[job.hash] = std::move(job.pipeline);
+	}
+
+	if (progress)
+	{
+		progress(1.0f);
+	}
+}
+
+static void PrecompileUserPipelines(std::vector<PipelineCacheEntry>& entries, const std::function<void(float)>& progress = {})
+{
+	if (entries.empty())
+	{
+		return;
+	}
+
+	LOGFN("PipelineCache: Loading {} entries...", entries.size());
+
+	auto totalStart = std::chrono::steady_clock::now();
+	uint32_t skipped = 0;
+	uint32_t dropped = 0;
+
+	std::vector<PipelineCompileJob> jobs;
+	ankerl::unordered_dense::set<XXH64_hash_t, xxHash> queued;
+
+	for (auto& entry : entries)
+	{
+		if (!IsPipelineCacheEntryInRange(entry))
+		{
+			dropped++;
+			continue;
+		}
+
+		entry.pipelineHash = ComputePipelineEntryHash(entry);
+		if (!QueuePipelineCompile(entry, jobs, queued))
+		{
+			EnqueueDeferredPipeline(entry);
+			skipped++;
+		}
+
+		{
+			std::lock_guard lock(g_pipelineCacheMutex);
+			g_pipelineCacheEntries.emplace(entry.pipelineHash, entry);
+		}
+	}
+
+	CompilePipelineJobs(jobs, progress);
+
+	auto totalElapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - totalStart).count();
+	LOGFN("PipelineCache: Precompiled {} pipelines ({} skipped, {} dropped) in {:.2f} ms", jobs.size(), skipped, dropped, totalElapsed);
 }
 
 static void PrecompileStaticPipelines(const std::function<void(float)>& progress = {})
@@ -1196,27 +1161,23 @@ static void PrecompileStaticPipelines(const std::function<void(float)>& progress
 	LOGFN("PipelineCache: Precompiling {} static pipelines...", g_staticPipelineCacheCount);
 
 	auto totalStart = std::chrono::steady_clock::now();
-	uint32_t compiled = 0;
 	uint32_t deferred = 0;
+
+	std::vector<PipelineCompileJob> jobs;
+	ankerl::unordered_dense::set<XXH64_hash_t, xxHash> queued;
+	jobs.reserve(g_staticPipelineCacheCount);
 
 	auto entries = reinterpret_cast<const PipelineCacheEntry*>(g_staticPipelineCacheData);
 	for (size_t i = 0; i < g_staticPipelineCacheCount; i++)
 	{
-		if (TryCompileFromCacheEntry(entries[i]))
-		{
-			compiled++;
-		}
-		else
+		if (!QueuePipelineCompile(entries[i], jobs, queued))
 		{
 			EnqueueDeferredPipeline(entries[i]);
 			deferred++;
 		}
-
-		if (progress)
-		{
-			progress(PIPELINE_PRECOMPILE_SHADER_STAGE_END + (1.0f - PIPELINE_PRECOMPILE_SHADER_STAGE_END) * (float)(i + 1) / (float)g_staticPipelineCacheCount);
-		}
 	}
+
+	CompilePipelineJobs(jobs, progress);
 
 	{
 		std::lock_guard lock(g_pipelineCacheMutex);
@@ -1229,7 +1190,7 @@ static void PrecompileStaticPipelines(const std::function<void(float)>& progress
 	}
 
 	auto totalElapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - totalStart).count();
-	LOGFN("PipelineCache: Static precompiled {} pipelines ({} deferred) in {:.2f} ms", compiled, deferred, totalElapsed);
+	LOGFN("PipelineCache: Static precompiled {} pipelines ({} deferred) in {:.2f} ms", jobs.size(), deferred, totalElapsed);
 }
 
 
@@ -1995,6 +1956,7 @@ static void CreateImGuiBackend()
 	InitImGuiUtils();
 	ButtonGuide::Init();
 	InstallerWizard::Init();
+	BootPrecompile::Init();
 	OptionsMenu::Init();
 	MessageWindow::Init();
 
@@ -2568,6 +2530,13 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
 #ifdef SHADOW_RECOMP_D3D12
 				if (interfaceFunction == CreateD3D12Interface)
 				{
+					if (!CheckD3D12DeviceRequirements(g_device.get()))
+					{
+						g_device.reset();
+						g_interface.reset();
+						continue;
+					}
+
 					// TODO: This may be no longer be true with newer drivers
 					// Hardware resolve seems to be completely bugged on Intel D3D12 drivers.
 					g_hardwareResolve = (deviceDescription.vendor != RenderDeviceVendor::INTEL);
@@ -2612,6 +2581,14 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
 #endif
 
 	g_capabilities = g_device->getCapabilities();
+
+#ifdef SHADOW_RECOMP_D3D12
+	if (!g_vulkan && static_cast<plume::D3D12Device*>(g_device.get())->gpuUploadHeapFallback)
+	{
+		g_capabilities.gpuUploadHeap = false;
+	}
+#endif
+
 	FixedFunctionVertexShaderVariants::Initialize(g_device.get(), g_vulkan);
 	FixedFunctionPixelShaderVariants::Initialize(g_device.get(), g_vulkan);
 
@@ -3139,6 +3116,8 @@ static void ProcSetStreamSourceUP(const RenderCommand& cmd)
 	g_dirtyStates.vertexStreamLast = std::max<uint8_t>(g_dirtyStates.vertexStreamLast, args.StreamNumber);
 }
 
+static std::atomic<uint32_t> g_bufferUploadCount = 0;
+
 static const char* DeviceTypeName(RenderDeviceType type)
 {
 	switch (type)
@@ -3171,529 +3150,39 @@ static const char* PresentModeName(VkPresentModeKHR mode)
 	}
 }
 
-static std::atomic<uint32_t> g_bufferUploadCount = 0;
-
-static void DrawProfiler()
+GpuInfo Video::GetGpuInfo()
 {
-	bool toggleProfiler = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F1] != 0;
+	GpuInfo info{};
 
-	if (!g_profilerWasToggled && toggleProfiler)
+	const RenderDeviceDescription& description = g_device->getDescription();
+	info.api = g_vulkan ? "Vulkan" : "D3D12";
+	info.deviceName = description.name.c_str();
+	info.deviceType = DeviceTypeName(description.type);
+	info.vramMiB = (double)(description.dedicatedVideoMemory) / (1024.0 * 1024.0);
+
+	info.gpuWaits = g_waitForGPUCount;
+	info.bufferUploads = g_bufferUploadCount;
+	info.deviceNames = g_interface->getDeviceNames();
+
+	info.dynamicDepthBias = g_capabilities.dynamicDepthBias;
+	info.gpuUploadHeap = g_capabilities.gpuUploadHeap;
+	info.resolveModes = g_capabilities.resolveModes;
+	info.hardwareResolve = g_hardwareResolve;
+	info.hardwareDepthResolve = g_hardwareDepthResolve;
+	info.presentWait = g_capabilities.presentWait;
+	info.triangleFan = g_capabilities.triangleFan;
+	info.uma = g_capabilities.uma;
+
+	info.vulkan = g_vulkan;
+	if (g_vulkan)
 	{
-		g_profilerVisible = !g_profilerVisible;
-
-		GameWindow::SetFullscreenCursorVisibility(App::s_isInit ? g_profilerVisible : true);
+		info.mailboxPresentMode = GetVulkanSwapChain()->mailboxPresentModeSupported;
+		info.presentMode = PresentModeName(GetVulkanSwapChain()->createdPresentMode);
 	}
 
-	g_profilerWasToggled = toggleProfiler;
-	g_detailedProfilerEnabled.store(g_profilerVisible, std::memory_order_relaxed);
-
-	if (!g_profilerVisible)
-		return;
-
-	ImFont* font = ImFontAtlasSnapshot::GetFont("FOT-SeuratPro-DB.otf"); //ImGui::GetIO().Fonts->Fonts[0];
-
-	float defaultScale = font->Scale;
-	font->Scale = (ImGui::GetDefaultFont()->FontSize / font->FontSize) * Config::ProfilerFontScale.Value;
-	ImGui::PushFont(font);
-
-#define IMGUI_GENERIC_ROW(name, value, ...) \
-	ImGui::TableNextColumn(); \
-	ImGui::Text(name); \
-	ImGui::TableNextColumn(); \
-	ImGui::Text(value, __VA_ARGS__);
-
-	if (ImGui::Begin("Profiler", &g_profilerVisible))
-	{
-		g_applicationValues[g_profilerValueIndex] = g_frameIntervalMs;
-
-		const double applicationAvg = std::accumulate(g_applicationValues, g_applicationValues + PROFILER_VALUE_COUNT, 0.0) / PROFILER_VALUE_COUNT;
-		double gpuFrameAvg = g_gpuFrameProfiler.UpdateAndReturnAverage();
-		double presentAvg = g_presentProfiler.UpdateAndReturnAverage();
-		double gameThreadAvg = g_updateDirectorProfiler.UpdateAndReturnAverage();
-		double renderThreadWorkAvg = g_renderDirectorProfiler.UpdateAndReturnAverage();
-		double frameFenceAvg = g_frameFenceProfiler.UpdateAndReturnAverage();
-		double presentWaitAvg = g_presentWaitProfiler.UpdateAndReturnAverage();
-		double swapChainAcquireAvg = g_swapChainAcquireProfiler.UpdateAndReturnAverage();
-		double frameEndWaitAvg = g_frameEndWaitProfiler.UpdateAndReturnAverage();
-		double rtPsoWorkAvg = g_rtPsoWorkAccum.UpdateAndReturnAverage();
-		double rtFlushWorkAvg = g_rtFlushWorkAccum.UpdateAndReturnAverage();
-		double rtDrawCallAvg = g_rtDrawCallAccum.UpdateAndReturnAverage();
-		double rtOtherCmdsAvg = g_rtOtherCmdsAccum.UpdateAndReturnAverage();
-		double rtBeginCmdListWorkAvg = g_rtBeginCmdListWorkAccum.UpdateAndReturnAverage();
-		double rtDrawHandlerAvg = g_rtDrawHandlerAccum.UpdateAndReturnAverage();
-		double rtQueueWaitAvg = g_rtQueueWaitAccum.UpdateAndReturnAverage();
-		double rtQueueWaitInFrameAvg = g_rtQueueWaitInFrameAccum.UpdateAndReturnAverage();
-		double gtDrawRecordingAvg = g_gtDrawRecordingAccum.UpdateAndReturnAverage();
-		double gtStateFlushAvg = g_gtStateFlushAccum.UpdateAndReturnAverage();
-
-		if (ImGui::CollapsingHeader("Performance", ImGuiTreeNodeFlags_DefaultOpen))
-		{
-			if (ImPlot::BeginPlot("Frame Time"))
-			{
-				ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 20.0);
-				ImPlot::SetupAxis(ImAxis_Y1, "ms", ImPlotAxisFlags_None);
-				ImPlot::PlotLine<double>("Application", g_applicationValues, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("GPU Frame", g_gpuFrameProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("Present", g_presentProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("Game Thread", g_updateDirectorProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("Render-Thread Work", g_renderDirectorProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("Present Wait", g_presentWaitProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("Frame Fence", g_frameFenceProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("Swap Chain Acquire", g_swapChainAcquireProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::PlotLine<double>("Frame End Wait", g_frameEndWaitProfiler.values, PROFILER_VALUE_COUNT, 1.0, 0.0, ImPlotLineFlags_None, g_profilerValueIndex);
-				ImPlot::EndPlot();
-			}
-
-			if (ImGui::Button("Copy Stats"))
-			{
-				double psoCur = g_rtPsoWorkAccum.value.load();
-				double flushCur = g_rtFlushWorkAccum.value.load();
-				double drawHandlerCur = g_rtDrawHandlerAccum.value.load();
-				double drawCallCur = g_rtDrawCallAccum.value.load();
-				double queueWaitCur = g_rtQueueWaitAccum.value.load();
-				std::string text = fmt::format(
-					"AVERAGES:\n"
-					"Application          {:.4g} ms\n"
-					"GPU Frame            {:.4g} ms\n"
-					"Present              {:.4g} ms\n"
-					"Game Thread          {:.4g} ms\n"
-					"Render-Thread Work   {:.4g} ms\n"
-					"Present Wait         {:.4g} ms\n"
-					"Frame Fence          {:.4g} ms\n"
-					"Swap Chain Acquire   {:.4g} ms\n"
-					"Frame End Wait       {:.4g} ms\n"
-					"\n"
-					"RENDER-THREAD BREAKDOWN (averages):\n"
-					"PSO Work             {:.4g} ms\n"
-					"Per-Draw Flush       {:.4g} ms\n"
-					"  (excl. PSO)        {:.4g} ms\n"
-					"Draw Calls (API)     {:.4g} ms\n"
-					"Draw Handlers (tot)  {:.4g} ms\n"
-					"  Draw Pre-Work      {:.4g} ms\n"
-					"Other Cmds           {:.4g} ms\n"
-					"Begin CmdList Work   {:.4g} ms\n"
-					"Queue Wait (starved) {:.4g} ms\n"
-					"\n"
-					"COMMAND COUNTS (last frame):\n"
-					"Draw Calls            {}\n"
-					"State Changes         {}\n"
-					"Total Commands        {}\n"
-					"PSO per Draw          {:.2f} us\n"
-					"API Call per Draw     {:.2f} us\n"
-					"PSO Cache Hits        {} / {} ({:.1f}%)\n"
-					"\n"
-					"GAME-THREAD BREAKDOWN (averages):\n"
-					"Draw Recording        {:.4g} ms\n"
-					"  State Flush         {:.4g} ms\n"
-					"Present (in GT)       {:.4g} ms\n"
-					"Game Logic            {:.4g} ms\n"
-					"\n"
-					"CURRENT:\n"
-					"Application          {:.4g} ms ({:.1f} FPS)\n"
-					"GPU Frame            {:.4g} ms ({:.1f} FPS)\n"
-					"Render-Thread Work   {:.4g} ms\n"
-					"PSO Work (current)   {:.4g} ms\n"
-					"Per-Draw Flush (cur) {:.4g} ms\n"
-					"Draw Handlers (cur)  {:.4g} ms\n"
-					"  Draw Pre-Work(cur) {:.4g} ms\n"
-					"Draw Calls (cur)     {:.4g} ms\n"
-					"Other Cmds (cur)     {:.4g} ms\n"
-					"Queue Wait (cur)     {:.4g} ms\n"
-					"Draw Recording (cur) {:.4g} ms\n"
-					"Present (in GT, cur) {:.4g} ms\n"
-					"Game Logic (cur)     {:.4g} ms\n",
-					applicationAvg, gpuFrameAvg, presentAvg, gameThreadAvg, renderThreadWorkAvg,
-					presentWaitAvg, frameFenceAvg, swapChainAcquireAvg, frameEndWaitAvg,
-					rtPsoWorkAvg, rtFlushWorkAvg, std::max(rtFlushWorkAvg - rtPsoWorkAvg, 0.0), rtDrawCallAvg,
-					rtDrawHandlerAvg, std::max(rtDrawHandlerAvg - rtFlushWorkAvg - rtDrawCallAvg, 0.0),
-					rtOtherCmdsAvg, rtBeginCmdListWorkAvg, rtQueueWaitAvg,
-					g_drawCallCountSnapshot, g_stateChangeCountSnapshot, g_totalCommandCountSnapshot,
-					g_drawCallCountSnapshot > 0 ? rtPsoWorkAvg * 1000.0 / g_drawCallCountSnapshot : 0.0,
-					g_drawCallCountSnapshot > 0 ? rtDrawCallAvg * 1000.0 / g_drawCallCountSnapshot : 0.0,
-					g_psoCacheHitsSnapshot, g_psoCacheHitsSnapshot + g_psoCacheMissesSnapshot,
-					(g_psoCacheHitsSnapshot + g_psoCacheMissesSnapshot) > 0 ? 100.0 * g_psoCacheHitsSnapshot / (g_psoCacheHitsSnapshot + g_psoCacheMissesSnapshot) : 0.0,
-					gtDrawRecordingAvg, gtStateFlushAvg, presentAvg, std::max(gameThreadAvg - gtDrawRecordingAvg - presentAvg, 0.0),
-					g_frameIntervalMs, 1000.0 / std::max(g_frameIntervalMs, 0.001),
-					g_gpuFrameProfiler.value.load(), (g_gpuFrameProfiler.value.load() > 0.0 ? 1000.0 / g_gpuFrameProfiler.value.load() : 0.0),
-					g_renderDirectorProfiler.value.load(),
-					psoCur, flushCur, drawHandlerCur, std::max(drawHandlerCur - flushCur - drawCallCur, 0.0), drawCallCur, g_rtOtherCmdsAccum.value.load(), queueWaitCur,
-					g_gtDrawRecordingAccum.value.load(), g_presentProfiler.value.load(), std::max(g_updateDirectorProfiler.value.load() - g_gtDrawRecordingAccum.value.load() - g_presentProfiler.value.load(), 0.0));
-				ImGui::SetClipboardText(text.c_str());
-			}
-
-			g_profilerValueIndex = (g_profilerValueIndex + 1) % PROFILER_VALUE_COUNT;
-
-			if (ImGui::BeginTable("Performance", 5))
-			{
-				ImGui::TableSetupColumn("Name");
-				ImGui::TableSetupColumn("Current Time");
-				ImGui::TableSetupColumn("Average Time");
-				ImGui::TableSetupColumn("Current FPS");
-				ImGui::TableSetupColumn("Average FPS");
-				ImGui::TableHeadersRow();
-
-				// Indentation = nesting. "(wait)" = blocked. "(async)" = other worker.
-				auto drawPerfRow = [&](const char* name, double ms, double msAvg, bool showFPS = false, const char* note = nullptr)
-					{
-						ImGui::TableNextColumn();
-						ImGui::TextUnformatted(name);
-
-						if (note != nullptr && ImGui::IsItemHovered())
-							ImGui::SetTooltip("%s", note);
-
-						ImGui::TableNextColumn();
-						ImGui::Text("%.3f ms (%.1f%%)", ms, g_frameIntervalMs > 0.0 ? ms / g_frameIntervalMs * 100.0 : 0.0);
-						ImGui::TableNextColumn();
-						ImGui::Text("%.3f ms (%.1f%%)", msAvg, applicationAvg > 0.0 ? msAvg / applicationAvg * 100.0 : 0.0);
-						ImGui::TableNextColumn();
-
-						if (showFPS)
-							ImGui::Text("%.3f FPS", 1000.0 / std::max(ms, 0.001));
-						else
-							ImGui::TextUnformatted("N/A");
-
-						ImGui::TableNextColumn();
-
-						if (showFPS)
-							ImGui::Text("%.3f FPS", 1000.0 / std::max(msAvg, 0.001));
-						else
-							ImGui::TextUnformatted("N/A");
-					};
-
-				// Gray group label row; the value columns stay empty.
-				auto drawPerfGroup = [&](const char* label, const char* note = nullptr)
-					{
-						ImGui::TableNextColumn();
-						ImGui::TextDisabled("%s", label);
-
-						if (note != nullptr && ImGui::IsItemHovered())
-							ImGui::SetTooltip("%s", note);
-
-						ImGui::TableNextColumn();
-						ImGui::TableNextColumn();
-						ImGui::TableNextColumn();
-						ImGui::TableNextColumn();
-					};
-
-				// Percentages are shares of the frame period (Application).
-				drawPerfRow("Application", g_frameIntervalMs, applicationAvg, true, "Whole frame period, wall clock, Present to Present.\n\nThe budget: compare the Work rows below against it.\nWall-clock thread totals are in Copy Stats.");
-				drawPerfGroup("Work (non-idle)",
-					"Busy time only: what each stage actually spends working.\n\nThe biggest Work row against Application is the bottleneck.");
-				drawPerfRow("    Game Thread", std::max(g_updateDirectorProfiler.value.load() - g_presentProfiler.value.load(), 0.0), std::max(gameThreadAvg - presentAvg, 0.0), true, "Game logic plus draw recording.\n\nThe CPU work that builds the frame; its waiting lives in the Idle rows below.");
-				drawPerfRow("    Render Thread (async)", std::max(g_renderDirectorProfiler.value.load() - g_rtQueueWaitInFrameAccum.value.load(), 0.0), std::max(renderThreadWorkAvg - rtQueueWaitInFrameAvg, 0.0), true, "The render thread translating game commands into GPU API calls,\nwith its idle queue waits removed.\n\nRuns alongside the game thread; the wall-clock total is in Copy Stats.");
-				drawPerfRow("    GPU (async)", g_gpuFrameProfiler.value.load(), gpuFrameAvg, true, "Time the GPU spends drawing the frame.\n\nMeasured with GPU timestamp queries; runs on its own clock,\noverlaps the frame period.");
-				drawPerfGroup("Idle",
-					"Waiting, not work: deliberate pacing or one stage blocked on another.\n\nIt does not count toward the Work rows above.");
-				drawPerfGroup("    Game Thread");
-				drawPerfRow("        Present", g_presentProfiler.value.load(), presentAvg, false, "Video::Present on the game thread: draws the overlay UI and\nqueues the frame end for the render thread.\n\nThe (wait) row below is the time it was blocked.");
-				drawPerfRow("            Frame End (wait)", g_frameEndWaitProfiler.value.load(), frameEndWaitAvg, false, "Blocked waiting for the render thread to finish\na frame end.\n\nNear zero unless the render thread is the bottleneck,\nor the game thread waits on purpose (VSync, GPU bound).");
-				drawPerfGroup("    Render Thread");
-				drawPerfRow("        Frame Fence (wait)", g_frameFenceProfiler.value.load(), frameFenceAvg, false, "Blocked waiting for the GPU to finish an older frame\n(backpressure from the buffered-frame pipeline).");
-				drawPerfRow("        Swap Chain Acquire", g_swapChainAcquireProfiler.value.load(), swapChainAcquireAvg, false, "Acquiring a free backbuffer image from the swap chain.");
-				drawPerfRow("        Present Wait (VSync)", g_presentWaitProfiler.value.load(), presentWaitAvg, false, "VSync pacing: waiting on the swap chain between frames\n(Vsync ON FIFO only).");
-				drawPerfRow("        Queue Wait", g_rtQueueWaitInFrameAccum.value.load(), rtQueueWaitInFrameAvg, false, "Starved render thread: commands exhausted, waiting for the\ngame thread to send more.\n\nSame value as Queue Wait (idle) in the Render-Thread Breakdown.");
-
-				ImGui::EndTable();
-			}
-
-			if (ImGui::CollapsingHeader("Render-Thread Breakdown"))
-			{
-				if (ImGui::BeginTable("RT Breakdown", 4))
-				{
-					ImGui::TableSetupColumn("Name");
-					ImGui::TableSetupColumn("Current");
-					ImGui::TableSetupColumn("Average");
-					ImGui::TableSetupColumn("% of Render Thread Work");
-					ImGui::TableHeadersRow();
-
-					auto drawRtRow = [&](const char* name, double cur, double avg, const char* note = nullptr)
-						{
-							double rtCur = g_renderDirectorProfiler.value.load();
-							double rtAvg = renderThreadWorkAvg;
-							ImGui::TableNextColumn();
-							ImGui::TextUnformatted(name);
-
-							if (note != nullptr && ImGui::IsItemHovered())
-								ImGui::SetTooltip("%s", note);
-
-							ImGui::TableNextColumn();
-							ImGui::Text("%.3f ms", cur);
-							ImGui::TableNextColumn();
-							ImGui::Text("%.3f ms", avg);
-							ImGui::TableNextColumn();
-							ImGui::Text("%.1f%% / %.1f%%", rtCur > 0.0 ? (cur / rtCur * 100.0) : 0.0, rtAvg > 0.0 ? (avg / rtAvg * 100.0) : 0.0);
-						};
-
-					// Gray group label row; the value columns stay empty.
-					auto drawRtGroup = [&](const char* label)
-						{
-							ImGui::TableNextColumn();
-							ImGui::TextDisabled("%s", label);
-							ImGui::TableNextColumn();
-							ImGui::TableNextColumn();
-							ImGui::TableNextColumn();
-						};
-
-					// Roughly one frame on the render thread, in order: open the command
-					// list, apply state changes, run the draws. Idle time is grouped last.
-					double psoCur = g_rtPsoWorkAccum.value.load();
-					double flushCur = g_rtFlushWorkAccum.value.load();
-					double drawHandlerCur = g_rtDrawHandlerAccum.value.load();
-					double drawCallCur = g_rtDrawCallAccum.value.load();
-					drawRtGroup("Work (non-idle)");
-					drawRtRow("Begin CmdList Work", g_rtBeginCmdListWorkAccum.value.load(), rtBeginCmdListWorkAvg,
-						"Resetting the command list for the next frame and freeing\n"
-						"one-frame resources.\n\n"
-						"Runs outside the main render-thread timer, so it comes on top\n"
-						"of Render-Thread Work.");
-					drawRtRow("Other Cmds", g_rtOtherCmdsAccum.value.load(), rtOtherCmdsAvg,
-						"Every command that is not a draw: texture and shader binds,\n"
-						"constant uploads, clears, viewport changes, cleanup.\n\n"
-						"High values mean too many small state changes between draws.");
-					// Draw Handlers total is inclusive of pre-work + FlushWork + DrawCall.
-					drawRtRow("Draw Handlers (total)", drawHandlerCur, rtDrawHandlerAvg,
-						"All time spent handling draw commands on the render thread.\n"
-						"Covers setup, state flush and the driver draw call.\n\n"
-						"Split into the three rows below.");
-					drawRtRow("  Draw Pre-Work", std::max(drawHandlerCur - flushCur - drawCallCur, 0.0),
-						std::max(rtDrawHandlerAvg - rtFlushWorkAvg - rtDrawCallAvg, 0.0),
-						"Draw handler time minus flush and driver draw call.\n\n"
-						"Leftover per-draw handling: primitive conversion and small\n"
-						"checks before the draw goes out.");
-					// FlushWork is inclusive of PSO work.
-					drawRtRow("  Per-Draw Flush", flushCur, rtFlushWorkAvg,
-						"Applying everything that changed before a draw can run:\n"
-						"barriers, multisample (MSAA) resolves, bindings, constants.\n\n"
-						"Includes PSO Work; the rows below split it out.");
-					drawRtRow("    PSO Work", psoCur, rtPsoWorkAvg,
-						"PSO = Pipeline State Object: the complete GPU setup for one draw,\n"
-						"including shaders, blend and depth handling.\n"
-						"This row is the cache lookup for that setup, plus building it on a miss.\n\n"
-						"High values mean cache misses or first-time shader builds.");
-					drawRtRow("    (excl. PSO)", std::max(flushCur - psoCur, 0.0), std::max(rtFlushWorkAvg - rtPsoWorkAvg, 0.0),
-						"Per-Draw Flush with the PSO time removed.\n\n"
-						"Isolates the cost of applying state from pipeline lookups.");
-					drawRtRow("  Draw Calls (API)", drawCallCur, rtDrawCallAvg,
-						"Time inside the actual GPU driver draw call.\n\n"
-						"High here with many draws means the driver call itself is\n"
-						"expensive, often from frequent state changes between draws.");
-					drawRtGroup("Idle");
-					drawRtRow("Queue Wait (idle)", g_rtQueueWaitInFrameAccum.value.load(), rtQueueWaitInFrameAvg,
-						"Idle while the frame is open: the render thread ran out of\n"
-						"commands and waits for the game thread to send more.\n\n"
-						"Not real work. High values mean the render thread is starved\n"
-						"and the bottleneck is earlier in the pipeline.\n"
-						"Waits while the next command list is still closed are excluded.");
-					// Begin CmdList Work runs OUTSIDE the g_renderDirectorProfiler bracket.
-					double totalAcctCur = flushCur + drawCallCur + g_rtOtherCmdsAccum.value.load() + g_rtBeginCmdListWorkAccum.value.load() + g_rtQueueWaitInFrameAccum.value.load();
-					double totalAcctAvg = rtFlushWorkAvg + rtDrawCallAvg + rtOtherCmdsAvg + rtBeginCmdListWorkAvg + rtQueueWaitInFrameAvg;
-					ImGui::TableNextColumn(); ImGui::TextDisabled("Total Acct.");
-					if (ImGui::IsItemHovered())
-						ImGui::SetTooltip("%s", "Sum of the rows above: flush, draws, other commands,\ncommand list open and queue wait.\n\nCompare with Render-Thread Work to see how much of the\nrender thread's time is explained.");
-					ImGui::TableNextColumn(); ImGui::TextDisabled("%.3f ms", totalAcctCur);
-					ImGui::TableNextColumn(); ImGui::TextDisabled("%.3f ms", totalAcctAvg);
-					ImGui::TableNextColumn(); ImGui::TextDisabled("(vs Render-Thread Work: %.3f ms)", renderThreadWorkAvg);
-
-					ImGui::EndTable();
-				}
-				ImGui::Separator();
-				ImGui::TextUnformatted("Per-Frame Command Counts");
-				ImGui::SameLine();
-				ImGui::TextDisabled("(last frame)");
-				{
-					double psoPerDraw = g_drawCallCountSnapshot > 0 ? g_rtPsoWorkAccum.value.load() / g_drawCallCountSnapshot : 0.0;
-					double drawApiPerDraw = g_drawCallCountSnapshot > 0 ? g_rtDrawCallAccum.value.load() / g_drawCallCountSnapshot : 0.0;
-					ImGui::Text("  Draw Calls:        %u", g_drawCallCountSnapshot);
-					ImGui::Text("  State Changes:     %u", g_stateChangeCountSnapshot);
-					ImGui::Text("  Total Commands:    %u", g_totalCommandCountSnapshot);
-					ImGui::Text("  PSO / Draw:        %.2f us", psoPerDraw * 1000.0);
-					ImGui::Text("  API Call / Draw:   %.2f us", drawApiPerDraw * 1000.0);
-					uint32_t psoTotal = g_psoCacheHitsSnapshot + g_psoCacheMissesSnapshot;
-					ImGui::Text("  PSO Cache Hits:    %u / %u (%.1f%%)", g_psoCacheHitsSnapshot, psoTotal,
-						psoTotal > 0 ? 100.0 * g_psoCacheHitsSnapshot / psoTotal : 0.0);
-				}
-			}
-
-			if (ImGui::CollapsingHeader("Game-Thread Breakdown"))
-			{
-				if (ImGui::BeginTable("GT Breakdown", 4))
-				{
-					ImGui::TableSetupColumn("Name");
-					ImGui::TableSetupColumn("Current");
-					ImGui::TableSetupColumn("Average");
-					ImGui::TableSetupColumn("% of Game Thread");
-					ImGui::TableHeadersRow();
-
-					auto drawGtRow = [&](const char* name, double cur, double avg, const char* note = nullptr)
-						{
-							double gtCur = g_updateDirectorProfiler.value.load();
-							double gtAvg = gameThreadAvg;
-							ImGui::TableNextColumn();
-							ImGui::TextUnformatted(name);
-
-							if (note != nullptr && ImGui::IsItemHovered())
-								ImGui::SetTooltip("%s", note);
-
-							ImGui::TableNextColumn();
-							ImGui::Text("%.3f ms", cur);
-							ImGui::TableNextColumn();
-							ImGui::Text("%.3f ms", avg);
-							ImGui::TableNextColumn();
-							ImGui::Text("%.1f%% / %.1f%%", gtCur > 0.0 ? (cur / gtCur * 100.0) : 0.0, gtAvg > 0.0 ? (avg / gtAvg * 100.0) : 0.0);
-						};
-
-					double drawRecCur = g_gtDrawRecordingAccum.value.load();
-					double stateFlushCur = g_gtStateFlushAccum.value.load();
-					double presentCur = g_presentProfiler.value.load();
-					double gameLogicCur = std::max(g_updateDirectorProfiler.value.load() - drawRecCur - presentCur, 0.0); // Game Thread includes present, so subtract (sub_57630)
-					double gameLogicAvg = std::max(gameThreadAvg - gtDrawRecordingAvg - presentAvg, 0.0);
-					// Roughly one frame on the game thread, in order: run the game logic,
-					// record draws, then hand the frame over (mostly waiting).
-					drawGtRow("Game Logic", gameLogicCur, gameLogicAvg,
-						"Everything else the game does in a frame: simulation, scripts,\n"
-						"animation, collision.\n\n"
-						"Computed as the wall-clock Game Thread total minus Draw Recording minus Present.");
-					drawGtRow("Draw Recording", drawRecCur, gtDrawRecordingAvg,
-						"The game thread converting its draw calls into commands for the\n"
-						"render thread: vertex data copies, vertex patching, queueing.\n\n"
-						"Runs while the game builds the frame. Includes State Flush.");
-					drawGtRow("  State Flush", stateFlushCur, gtStateFlushAvg,
-						"Sending the settings that changed since the last draw:\n"
-						"textures, shaders, constants, blend modes.");
-					drawGtRow("Present", presentCur, presentAvg,
-						"Handing the finished frame over: waiting for the render thread\n"
-						"and the GPU, showing the image, then pacing to the target FPS.\n\n"
-						"Mostly waiting, not CPU work.\n"
-						"The (wait) rows under Present in the main table show which\n"
-						"side it waited on.");
-					ImGui::EndTable();
-				}
-			}
-		}
-
-		if (ImGui::CollapsingHeader("Configuration", ImGuiTreeNodeFlags_DefaultOpen))
-		{
-			ImGui::TextUnformatted("Profiler Font Size");
-			ImGui::PushItemWidth(-1);
-			ImGui::SliderFloat("##ProfilerFontSize", &Config::ProfilerFontScale.Value, 0.1f, 2.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-			ImGui::PopItemWidth();
-
-			ImGui::Separator();
-
-			ImGui::Checkbox("Show FPS", &Config::ShowFPS.Value);
-		}
-
-		if (g_userHeap.heap != nullptr && g_userHeap.physicalHeap != nullptr)
-		{
-			if (ImGui::CollapsingHeader("Memory"))
-			{
-				O1HeapDiagnostics diagnostics, physicalDiagnostics;
-				{
-					std::lock_guard lock(g_userHeap.mutex);
-					diagnostics = o1heapGetDiagnostics(g_userHeap.heap);
-				}
-				{
-					std::lock_guard lock(g_userHeap.physicalMutex);
-					physicalDiagnostics = o1heapGetDiagnostics(g_userHeap.physicalHeap);
-				}
-
-				if (ImGui::BeginTable("Memory", 2))
-				{
-					IMGUI_GENERIC_ROW("Heap Allocated", "%d MB", int32_t(diagnostics.allocated / (1024 * 1024)));
-					IMGUI_GENERIC_ROW("Physical Heap Allocated", "%d MB", int32_t(physicalDiagnostics.allocated / (1024 * 1024)));
-
-					ImGui::EndTable();
-				}
-			}
-		}
-
-		if (ImGui::CollapsingHeader("GPU"))
-		{
-			if (ImGui::BeginTable("GPU", 2))
-			{
-				IMGUI_GENERIC_ROW("API", "%s", g_vulkan ? "Vulkan" : "D3D12");
-
-				if (auto pSDLVideoDriver = SDL_GetCurrentVideoDriver())
-				{
-					IMGUI_GENERIC_ROW("SDL Video Driver", "%s", pSDLVideoDriver);
-				}
-
-				IMGUI_GENERIC_ROW("Device", "%s", g_device->getDescription().name.c_str());
-				IMGUI_GENERIC_ROW("Device Type", "%s", DeviceTypeName(g_device->getDescription().type));
-				IMGUI_GENERIC_ROW("VRAM", "%.2f MiB", (double)(g_device->getDescription().dedicatedVideoMemory) / (1024.0 * 1024.0));
-				IMGUI_GENERIC_ROW("GPU Waits", "%d", int32_t(g_waitForGPUCount));
-				IMGUI_GENERIC_ROW("Buffer Uploads", "%d", int32_t(g_bufferUploadCount));
-
-				IMGUI_GENERIC_ROW("Resolution", "%dx%d (%dx%d)",
-					Video::s_viewportWidth, Video::s_viewportHeight,
-					uint32_t(round(Video::s_viewportWidth * Config::ResolutionScale)),
-					uint32_t(round(Video::s_viewportHeight * Config::ResolutionScale)));
-
-				ImGui::EndTable();
-			}
-
-			ImGui::Separator();
-
-			if (ImGui::TreeNode("Devices"))
-			{
-				ImGui::Indent();
-
-				if (ImGui::BeginTable("Devices", 2))
-				{
-					auto deviceIndex = 0;
-
-					for (const auto& deviceName : g_interface->getDeviceNames())
-					{
-						ImGui::TableNextColumn();
-						ImGui::Text("Device #%d", deviceIndex++);
-						ImGui::TableNextColumn();
-						ImGui::Text("%s", deviceName.c_str());
-						ImGui::SameLine();
-					}
-
-					ImGui::EndTable();
-				}
-
-				ImGui::Unindent();
-				ImGui::TreePop();
-			}
-
-			if (ImGui::TreeNode("Features"))
-			{
-				ImGui::Indent();
-
-				if (ImGui::BeginTable("Features", 2))
-				{
-					IMGUI_GENERIC_ROW("Dynamic Depth Bias", "%s", g_capabilities.dynamicDepthBias ? "Supported" : "Unsupported");
-					IMGUI_GENERIC_ROW("GPU Upload Heap", "%s", g_capabilities.gpuUploadHeap ? "Supported" : "Unsupported");
-					IMGUI_GENERIC_ROW("Hardware Resolve Modes", "%s", g_capabilities.resolveModes ? "Supported" : "Unsupported");
-					IMGUI_GENERIC_ROW("Hardware Resolve", "%s", g_hardwareResolve ? "Enabled" : "Disabled");
-					IMGUI_GENERIC_ROW("Hardware Depth Resolve", "%s", g_hardwareDepthResolve ? "Enabled" : "Disabled");
-					IMGUI_GENERIC_ROW("Present Wait", "%s", g_capabilities.presentWait ? "Supported" : "Unsupported");
-					if (g_vulkan)
-					{
-						IMGUI_GENERIC_ROW("Mailbox Present Mode", "%s", GetVulkanSwapChain()->mailboxPresentModeSupported ? "Supported" : "Unsupported");
-						IMGUI_GENERIC_ROW("Present Mode", "%s", PresentModeName(GetVulkanSwapChain()->createdPresentMode));
-					}
-					IMGUI_GENERIC_ROW("Triangle Fan", "%s", g_capabilities.triangleFan ? "Supported" : "Unsupported");
-					IMGUI_GENERIC_ROW("UMA", "%s", g_capabilities.uma ? "Supported" : "Unsupported");
-
-					ImGui::EndTable();
-				}
-
-				ImGui::Unindent();
-				ImGui::TreePop();
-			}
-		}
-	}
-
-#undef IMGUI_GENERIC_ROW
-
-	ImGui::End();
-	ImGui::PopFont();
-
-	font->Scale = defaultScale;
+	return info;
 }
+
 
 // The refresh rate (Hz) of the display holding the game window, or 0 when
 // the display or its mode cannot be determined.
@@ -3833,6 +3322,7 @@ static void DrawImGui(X86Context* ctx)
 	AchievementOverlay::Draw(ctx);
 	ButtonGuide::Draw();
 	InstallerWizard::Draw(ctx);
+	BootPrecompile::Draw();
 	MessageWindow::Draw(ctx);
 	Fader::Draw();
 
@@ -4139,17 +3629,45 @@ void Video::Present(X86Context* ctx)
 	g_presentProfiler.End();
 }
 
-void Video::PrecompileShadersAndPipelines()
+static std::function<void(float)> MakeStageProgress(const std::function<void(float)>& progress, float begin, float end)
 {
-	PrecompileShaders();
-	PrecompileStaticPipelines();
-	PrecompileUserPipelines();
+	if (!progress)
+	{
+		return {};
+	}
+	return [&progress, begin, end](float stage) { progress(begin + (end - begin) * stage); };
+}
+
+void Video::PrecompileShadersAndPipelines(const std::function<void(float)>& progress)
+{
+	auto userEntries = LoadUserPipelineCache();
+	if (!userEntries.empty())
+	{
+		ankerl::unordered_dense::set<XXH64_hash_t> staticHashes;
+		staticHashes.reserve(g_staticPipelineCacheCount);
+		auto staticEntries = reinterpret_cast<const PipelineCacheEntry*>(g_staticPipelineCacheData);
+		for (size_t i = 0; i < g_staticPipelineCacheCount; i++)
+		{
+			staticHashes.insert(ComputePipelineEntryHash(staticEntries[i]));
+		}
+		// avoid double counting
+		std::erase_if(userEntries, [&](const PipelineCacheEntry& entry) { return staticHashes.contains(ComputePipelineEntryHash(entry)); });
+	}
+
+	const float pipelineTotal = float(g_staticPipelineCacheCount + userEntries.size());
+	const float staticEnd = pipelineTotal > 0.0f
+		? PIPELINE_PRECOMPILE_SHADER_STAGE_END + (1.0f - PIPELINE_PRECOMPILE_SHADER_STAGE_END) * (float(g_staticPipelineCacheCount) / pipelineTotal)
+		: 1.0f;
+
+	PrecompileShaders(MakeStageProgress(progress, 0.0f, PIPELINE_PRECOMPILE_SHADER_STAGE_END));
+	PrecompileStaticPipelines(MakeStageProgress(progress, PIPELINE_PRECOMPILE_SHADER_STAGE_END, staticEnd));
+	PrecompileUserPipelines(userEntries, MakeStageProgress(progress, staticEnd, 1.0f));
 }
 
 void Video::PrecompileShadersAndPipelinesForInstall(const std::function<void(float)>& progress)
 {
-	PrecompileShaders(progress);
-	PrecompileStaticPipelines(progress);
+	PrecompileShaders(MakeStageProgress(progress, 0.0f, PIPELINE_PRECOMPILE_SHADER_STAGE_END));
+	PrecompileStaticPipelines(MakeStageProgress(progress, PIPELINE_PRECOMPILE_SHADER_STAGE_END, 1.0f));
 }
 
 static PixelPushConstants BuildPixelPushConstants(const SharedConstants& constants)
