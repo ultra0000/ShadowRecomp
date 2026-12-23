@@ -113,6 +113,13 @@ enum class EWindowState : uint32_t
     Maximised
 };
 
+enum class EVSyncMode : uint32_t
+{
+    Auto,
+    Mailbox,
+    FIFO
+};
+
 enum class ETripleBuffering : uint32_t
 {
     Auto,

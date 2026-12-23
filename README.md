@@ -2,9 +2,6 @@
     <img src="https://github.com/FoxWorkshop/ShadowRecompResources/blob/master/images/logo/logo.png?raw=true" width="1024"/>
 </p>
 
-<h3 align="center">
-    Happy 21st Birthday, Shadow The Hedgehog
-</h3>
 
 <p align="center">
     <a href="https://github.com/FoxWorkshop/ShadowRecomp/releases/latest"><b>Download</b></a>
@@ -190,7 +187,7 @@ These required asset modifications and we felt it was better suited to a mod to 
 The Xbox version of the game has several missing sound effects.
 See [details here][issue 44] if interested.
 
-You will need to use a SFX Restoration mod to fix these defects.
+You will need to use a [SFX Restoration mod to fix these defects](https://gamebanana.com/mods/753099).
 
 ### What other platforms will be supported?
 

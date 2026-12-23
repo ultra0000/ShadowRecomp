@@ -6,6 +6,30 @@ on:
         required: true
       ASSET_REPO_TOKEN:
         required: true
+  workflow_dispatch:
+    inputs:
+      march:
+        description: "Target -march level"
+        type: choice
+        default: sandybridge
+        options:
+          - sandybridge # AVX (2011)
+          - x86-64-v2   # SSE4.2 (Nehalem, 2009)
+          - x86-64-v3   # AVX/AVX2 (Haswell, 2013)
+          - nehalem
+          - native
+      preset:
+        description: "CMake preset"
+        type: choice
+        default: Clang-Release
+        options:
+          - Clang-Release
+          - Clang-RelWithDebInfo-Aggressive
+          - Clang-Debug
+
+env:
+  SHADOW_RECOMP_MARCH: ${{ inputs.march || 'sandybridge' }}
+  MARCH_SUFFIX: ${{ inputs.march && inputs.march != 'sandybridge' && format('-{0}', inputs.march) || '' }}
 
 jobs:
   build-windows:
@@ -14,8 +38,7 @@ jobs:
     strategy:
       matrix:
         preset: [
-          "Clang-Release",
-          #"Clang-RelWithDebInfo-Aggressive"
+          "${{ inputs.preset || 'Clang-Release' }}",
         ]
         arch: [
           {"name": "x64", "runner": "windows-2025-vs2026"},
@@ -30,17 +53,9 @@ jobs:
         with:
           ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || '' }}
           allow-unsafe-pr-checkout: true
-          token: ${{ secrets.ASSET_REPO_TOKEN }}
 
-      # HACK: Fine-grained token can't access cross-org repos.
-      # REMOVE when XboxRecomp2 & assets repo go public.
       - name: Checkout Submodules
-        env:
-          TOKEN: ${{ secrets.ASSET_REPO_TOKEN }}
-        run: >-
-          git -c "url.https://x-access-token:$env:TOKEN@github.com/.insteadOf=https://github.com/"
-          -c submodule.tools/XboxRecomp2.update=none
-          submodule update --init --recursive
+        run: git -c submodule.fetchJobs=0 submodule update --init --recursive --depth 1
 
       - name: Fetch vcpkg baseline
         run: |
@@ -90,7 +105,7 @@ jobs:
         run: copy .\private\* .\ShadowRecompLib\private
 
       - name: Configure Project
-        run: cmake . --preset ${{ env.CMAKE_PRESET }} -DSHADOW_RECOMP_XBOXRECOMP2=binary
+        run: cmake . --preset ${{ env.CMAKE_PRESET }} -DSHADOW_RECOMP_XBOXRECOMP2=binary -DSHADOW_RECOMP_MARCH=${{ env.SHADOW_RECOMP_MARCH }}
         # -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache
 
       - name: Build Project
@@ -108,13 +123,11 @@ jobs:
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ShadowRecomp-Windows-${{ env.CMAKE_PRESET }}
+          name: ShadowRecomp-Windows-${{ env.CMAKE_PRESET }}${{ env.MARCH_SUFFIX }}
           path: .\release
-          retention-days: 3
 
       - name: Upload PDB
         uses: actions/upload-artifact@v7
         with:
-          name: ShadowRecomp-Windows-${{ env.CMAKE_PRESET }}-PDB
+          name: ShadowRecomp-Windows-${{ env.CMAKE_PRESET }}${{ env.MARCH_SUFFIX }}-PDB
           path: .\out\build\${{ env.CMAKE_PRESET }}\ShadowRecomp\ShadowRecomp.pdb
-          retention-days: 3

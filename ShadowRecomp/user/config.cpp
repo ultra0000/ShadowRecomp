@@ -334,6 +334,13 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EAspectRatio)
     { "21:9", EAspectRatio::Wide21x9 },
 };
 
+CONFIG_DEFINE_ENUM_TEMPLATE(EVSyncMode)
+{
+    { "Auto",    EVSyncMode::Auto },
+    { "Mailbox", EVSyncMode::Mailbox },
+    { "FIFO",    EVSyncMode::FIFO }
+};
+
 CONFIG_DEFINE_ENUM_TEMPLATE(ETripleBuffering)
 {
     { "Auto", ETripleBuffering::Auto },
