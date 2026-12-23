@@ -7,6 +7,7 @@
 #include <user/paths.h>
 #include <mod/mod_loader.h>
 #include <user/achievement_manager.h>
+#include <xxHashMap.h> // U&R
 
 // Original code from Unleashed Recomp, O.G Xbox uses similar file / write operation functions than Xbox 360.
 
@@ -131,6 +132,16 @@ std::filesystem::path FileSystem::ResolvePath(const std::string_view& path, bool
 		}
 	}
 
+	// U&R: check for overrides, use path if it exists.
+	// otherwise, use original file
+	std::filesystem::path possibleOverride = ResolveOverride(path);
+	if (!possibleOverride.empty())
+	{
+		if (logModFile) // we want to behave similarly
+			LOGF_IMPL(Utility, "U&R Override", "Overriding file: \"{}\"", reinterpret_cast<const char*>(possibleOverride.u8string().c_str()));
+		return possibleOverride;
+	}
+
 	std::filesystem::path p(path);
 	auto colonPos = path.find(':');
 	bool rootResolved = false;
@@ -181,7 +192,57 @@ std::filesystem::path FileSystem::ResolvePath(const std::string_view& path, bool
 		result = GetMainGameFolder();
 		result /= std::string(path);
 	}
+
 	return result;
+}
+
+
+// U&R: modified duplicate function from ModLoader.
+// there's probably a better way of doing this,
+// but for the time being, it works.
+// i just want to get started with the assets...
+static std::mutex g_afsMutex;
+static std::unordered_map<std::string, std::filesystem::path> g_afsReplacedFiles;
+static std::unordered_map<std::string, std::vector<std::string>> g_afsEntryNames;
+std::filesystem::path FileSystem::ResolveOverride(std::string_view path)
+{
+	std::string_view root;
+
+	size_t sepIndex = path.find(":\\");
+	if (sepIndex != std::string_view::npos)
+	{
+		root = path.substr(0, sepIndex);
+		path.remove_prefix(sepIndex + 2);
+	}
+
+	thread_local xxHashMap<std::filesystem::path> s_cache;
+
+	XXH64_hash_t hash = XXH3_64bits(path.data(), path.size());
+	auto findResult = s_cache.find(hash);
+	if (findResult != s_cache.end())
+		return findResult->second;
+
+	std::string pathStr(path);
+	std::replace(pathStr.begin(), pathStr.end(), '\\', '/');
+
+	// afs stuff
+	{
+		std::string lowerPath = pathStr;
+		std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+
+		std::lock_guard lock(g_afsMutex);
+		auto afsIt = g_afsReplacedFiles.find(lowerPath);
+		if (afsIt != g_afsReplacedFiles.end())
+			return s_cache.emplace(hash, afsIt->second).first->second;
+	}
+
+	std::filesystem::path fsPath(std::move(pathStr));
+	std::filesystem::path commonDir = "./override/";
+	std::filesystem::path modPath = (commonDir / fsPath).lexically_normal();
+	if (std::filesystem::exists(modPath))
+		return s_cache.emplace(hash, modPath).first->second;
+
+	return s_cache.emplace(hash, std::filesystem::path{}).first->second;
 }
 
 
