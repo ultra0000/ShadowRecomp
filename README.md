@@ -1,4 +1,13 @@
 <p align="center">
+    # Shadow the Hedegehog: Uncut & Reloaded
+</p>
+This is a heavily work-in-progress fork of ShadowRecomp, aiming to port over [Shadow the Hedgehog: Uncut & Reloaded (GameCube)](https://github.com/ultra0000/ShdTH-Reloaded) to it.
+
+ORIGINAL README BELOW.
+
+<hr>
+
+<p align="center">
     <img src="https://github.com/FoxWorkshop/ShadowRecompResources/blob/master/images/logo/logo.png?raw=true" width="1024"/>
 </p>
 
