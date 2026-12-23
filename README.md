@@ -1,7 +1,7 @@
 <p align="center">
-    # Shadow the Hedegehog: Uncut & Reloaded
+    <h1>Shadow the Hedegehog: Uncut & Reloaded</h1>
 </p>
-This is a heavily work-in-progress fork of ShadowRecomp, aiming to port over [Shadow the Hedgehog: Uncut & Reloaded (GameCube)](https://github.com/ultra0000/ShdTH-Reloaded) to it.
+This is a heavily work-in-progress fork of ShadowRecomp, aiming to port over <a href="https://github.com/ultra0000/ShdTH-Reloaded">Shadow the Hedgehog: Uncut & Reloaded (GameCube)</a> to it.
 
 ORIGINAL README BELOW.
 
