@@ -119,7 +119,7 @@ static const DriveMapping& GetDriveMapping(const std::string_view& letter)
 	return fallback;
 }
 
-std::filesystem::path FileSystem::ResolvePath(const std::string_view& path, bool checkForMods, bool logModFile)
+std::filesystem::path FileSystem::ResolvePath(const std::string_view& path, bool checkForMods, bool logModFile, bool skipOverride)
 {
 	if (checkForMods)
 	{
@@ -134,12 +134,15 @@ std::filesystem::path FileSystem::ResolvePath(const std::string_view& path, bool
 
 	// U&R: check for overrides, use path if it exists.
 	// otherwise, use original file
-	std::filesystem::path possibleOverride = ResolveOverride(path);
-	if (!possibleOverride.empty())
+	if (!skipOverride)
 	{
-		if (logModFile) // we want to behave similarly
-			LOGF_IMPL(Utility, "U&R Override", "Overriding file: \"{}\"", reinterpret_cast<const char*>(possibleOverride.u8string().c_str()));
-		return possibleOverride;
+		std::filesystem::path possibleOverride = ResolveOverride(path);
+		if (!possibleOverride.empty())
+		{
+			if (logModFile) // we want to behave similarly
+				LOGF_IMPL(Utility, "U&R Override", "Overriding file: \"{}\"", reinterpret_cast<const char*>(possibleOverride.u8string().c_str()));
+			return possibleOverride;
+		}
 	}
 
 	std::filesystem::path p(path);
@@ -201,10 +204,7 @@ std::filesystem::path FileSystem::ResolvePath(const std::string_view& path, bool
 // there's probably a better way of doing this,
 // but for the time being, it works.
 // i just want to get started with the assets...
-static std::mutex g_afsMutex;
-static std::unordered_map<std::string, std::filesystem::path> g_afsReplacedFiles;
-static std::unordered_map<std::string, std::vector<std::string>> g_afsEntryNames;
-std::filesystem::path FileSystem::ResolveOverride(std::string_view path)
+std::filesystem::path FileSystem::ResolveOverride(std::string_view path, bool skipAfs)
 {
 	std::string_view root;
 
@@ -226,21 +226,22 @@ std::filesystem::path FileSystem::ResolveOverride(std::string_view path)
 	std::replace(pathStr.begin(), pathStr.end(), '\\', '/');
 
 	// afs stuff
+	if (!skipAfs)
 	{
 		std::string lowerPath = pathStr;
 		std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-
-		std::lock_guard lock(g_afsMutex);
-		auto afsIt = g_afsReplacedFiles.find(lowerPath);
-		if (afsIt != g_afsReplacedFiles.end())
+		std::lock_guard lock(ModLoader::g_afsMutex);
+		
+		auto afsIt = ModLoader::g_afsReplacedFiles.find(lowerPath);
+		if (afsIt != ModLoader::g_afsReplacedFiles.end())
 			return s_cache.emplace(hash, afsIt->second).first->second;
 	}
 
 	std::filesystem::path fsPath(std::move(pathStr));
 	std::filesystem::path commonDir = "./override/";
-	std::filesystem::path modPath = (commonDir / fsPath).lexically_normal();
-	if (std::filesystem::exists(modPath))
-		return s_cache.emplace(hash, modPath).first->second;
+	std::filesystem::path ovPath = (commonDir / fsPath).lexically_normal();
+	if (std::filesystem::exists(ovPath))
+		return s_cache.emplace(hash, ovPath).first->second;
 
 	return s_cache.emplace(hash, std::filesystem::path{}).first->second;
 }

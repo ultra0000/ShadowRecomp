@@ -13,4 +13,8 @@ struct ModLoader
     static void ApplyHelperPatches();
 
     static void Init();
+
+    static std::mutex g_afsMutex;
+    static std::unordered_map<std::string, std::filesystem::path> g_afsReplacedFiles;
+    static std::unordered_map<std::string, std::vector<std::string>> g_afsEntryNames;
 };

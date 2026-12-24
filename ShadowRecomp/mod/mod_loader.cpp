@@ -66,9 +66,9 @@ const char* reservedIDName[] =
 static std::vector<Mod> g_mods;
 
 
-static std::mutex g_afsMutex; // I'm paranoid
-static std::unordered_map<std::string, std::filesystem::path> g_afsReplacedFiles; // used on startup to check which files are replaced by mods
-static std::unordered_map<std::string, std::vector<std::string>> g_afsEntryNames; 
+std::mutex ModLoader::g_afsMutex; // I'm paranoid
+std::unordered_map<std::string, std::filesystem::path> ModLoader::g_afsReplacedFiles; // used on startup to check which files are replaced by mods
+std::unordered_map<std::string, std::vector<std::string>> ModLoader::g_afsEntryNames;
 
 
 std::filesystem::path ModLoader::ResolvePath(std::string_view path)
@@ -102,8 +102,8 @@ std::filesystem::path ModLoader::ResolvePath(std::string_view path)
 		std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), [](unsigned char c) { return (char)std::tolower(c); });
 
 		std::lock_guard lock(g_afsMutex);
-		auto afsIt = g_afsReplacedFiles.find(lowerPath);
-		if (afsIt != g_afsReplacedFiles.end())
+		auto afsIt = ModLoader::g_afsReplacedFiles.find(lowerPath);
+		if (afsIt != ModLoader::g_afsReplacedFiles.end())
 			return s_cache.emplace(hash, afsIt->second).first->second;
 	}
 
@@ -853,13 +853,13 @@ static void LogIndividualFilesReplacement()
 				return std::any_of(mod.archiveWorker.begin(), mod.archiveWorker.end(), [&](const ModArchiveWorker& modWK) { return isMatchingName(modWK, archive); });
 			});
 
-		if (!isUsed)
+		if (!isUsed && ext != ".afs") // U&R: AFS for overrides
 			continue;
 
 		if (ext == ".afs")
 		{
-			g_afsEntryNames[archive] = GetAfsEntryNames(it->path());
-			archives.emplace_back(std::move(archive), g_afsEntryNames[archive]);
+			ModLoader::g_afsEntryNames[archive] = GetAfsEntryNames(it->path());
+			archives.emplace_back(std::move(archive), ModLoader::g_afsEntryNames[archive]);
 		}
 		else
 		{
@@ -1167,12 +1167,15 @@ X86_OVERRIDE_FUNC(sub_32A9A0)
 	uint32_t partition = static_cast<uint32_t>(GetHostParameter(ctx, 2));
 	uint32_t entry = static_cast<uint32_t>(GetHostParameter(ctx, 3));
 
+// U&R: we always want to override where possible
+#if 0
 	// call OG if no mods are replacing anything
 	if (!flagIndividualFileReplace || partition != 0)
 	{
 		__imp__sub_32A9A0(ctx, base);
 		return;
 	}
+#endif
 
 	// We first check which AFS is being used depending on voice language config, then we 
 	// look up the entry name in the table we built earlier.
@@ -1182,22 +1185,36 @@ X86_OVERRIDE_FUNC(sub_32A9A0)
 	const ModArchiveWorker* modWK = nullptr;
 	std::string key = "";
 
-	auto namesIt = g_afsEntryNames.find(archive);
-	if (namesIt != g_afsEntryNames.end() && entry < namesIt->second.size())
+	auto namesIt = ModLoader::g_afsEntryNames.find(archive);
+	if (namesIt != ModLoader::g_afsEntryNames.end() && entry < namesIt->second.size())
 	{
 		key = archive + "/" + namesIt->second[entry];
 		modWK = FindReplacedFiles(archive, HashLowerName(namesIt->second[entry]));
 	}
 
-	if (!modWK)
+	if (modWK)
 	{
-		__imp__sub_32A9A0(ctx, base);
-		return;
+		// U&R: mod replaces file, prioritize it
+		std::lock_guard lock(ModLoader::g_afsMutex);
+		ModLoader::g_afsReplacedFiles[key] = modWK->file;
 	}
-
+	else
 	{
-		std::lock_guard lock(g_afsMutex);
-		g_afsReplacedFiles[key] = modWK->file;
+		// U&R: no mod replaces file, use override instead
+		std::string ovPath = "d:\\afs\\" + std::filesystem::path(archive).stem().string() + "\\" + namesIt->second[entry];
+		std::filesystem::path fileOverride = FileSystem::ResolveOverride(ovPath, true);
+		
+		if (!fileOverride.empty())
+		{
+			std::lock_guard lock(ModLoader::g_afsMutex);
+			ModLoader::g_afsReplacedFiles[key] = fileOverride;
+		}
+		else
+		{
+			// U&R: no override found, just continue as normal
+			__imp__sub_32A9A0(ctx, base);
+			return;
+		}
 	}
 
 	// ADXT_StartFname copy the name, so a string under the guest stack is enough
@@ -1416,9 +1433,9 @@ void ModLoader::Init()
 		}
 	}
 
-	if (flagIndividualFileReplace)
+	// U&R: we want g_afsEntryNames to be populated, so we call it anyway
+	//if (flagIndividualFileReplace)
 		LogIndividualFilesReplacement();
-
 
 	// --- load codes if any ---
 

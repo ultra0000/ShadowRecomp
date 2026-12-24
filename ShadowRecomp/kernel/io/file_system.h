@@ -8,8 +8,8 @@ inline std::string GetGameExecutable() { return GetMainGameFolder() + "/" + Game
 
 struct FileSystem
 {
-    static std::filesystem::path ResolvePath(const std::string_view& path, bool checkForMods, bool logModFile = false);
+    static std::filesystem::path ResolvePath(const std::string_view& path, bool checkForMods, bool logModFile = false, bool skipOverride = false);
     
     // U&R
-    static std::filesystem::path ResolveOverride(std::string_view path);
+    static std::filesystem::path ResolveOverride(std::string_view path, bool skipAfs = false);
 };
